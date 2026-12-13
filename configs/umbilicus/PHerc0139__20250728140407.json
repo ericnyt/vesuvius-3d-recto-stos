@@ -1,0 +1,62 @@
+{
+ "points_zyx": [
+  [
+   1679.5,
+   2895.5,
+   2895.5
+  ],
+  [
+   3855.5,
+   3119.5,
+   2959.5
+  ],
+  [
+   6063.5,
+   3151.5,
+   3023.5
+  ],
+  [
+   8271.5,
+   3119.5,
+   3311.5
+  ],
+  [
+   10479.5,
+   3023.5,
+   3471.5
+  ],
+  [
+   12687.5,
+   3023.5,
+   3471.5
+  ],
+  [
+   14895.5,
+   3119.5,
+   2959.5
+  ],
+  [
+   17103.5,
+   3151.5,
+   2895.5
+  ],
+  [
+   19311.5,
+   3151.5,
+   2447.5
+  ]
+ ],
+ "metadata": {
+  "volume_url": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr",
+  "volume_shape_zyx": [
+   20974,
+   6621,
+   6621
+  ],
+  "coordinate_scale": 1.0,
+  "coordinate_level": 0,
+  "method": "UmbilicusCurve.estimate_from_volume_l3 (median foreground centroid of 9 low-res z slices), isolated per-volume chunk cache",
+  "estimator_source": "estimated_l3_centroid",
+  "pr2912_exception": "Exception 1: umbilicus file supplied from outside the crop"
+ }
+}

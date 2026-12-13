@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vesuvius-3d-recto-stos"
+version = "0.1.0"
+description = "Zero-mesh <= 2.5 mm crop-local 3D ink detection: 3D Poisson foliation recto bridge for 7.9-9.6 um Herculaneum scans"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "ericnyt" },
+]
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.11",
+  "torch>=2.1",
+  "pyarrow>=14.0",
+  "Pillow>=10.0",
+  "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+io = [
+  "zarr>=2.16",
+  "zstandard>=0.22",
+  "tifffile>=2023.7",
+  "jsonschema>=4.19",
+]
+dev = [
+  "pytest>=7.4",
+]
+
+[project.scripts]
+recto-stos-infer-crop = "recto_stos.infer_3d_crop:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
