@@ -32,7 +32,20 @@ Only these three ids are accepted by `load_whitelisted_25d_reader`. Weights are 
 
 ## Results
 
-All numbers below come from our own evaluation harness: band-max ROC-AUC, where each labelled point takes the maximum predicted probability inside a small band along the surface normal, plus an inter-wrap bleed fraction. The PHerc0841 baselines for official `stos` come from PR #2877 (DeepakEz). Our harness follows the same idea (band max along the normal, 9.366 um volume) but it is not the #2877 code; an exact rerun on the #2877 harness is pending, so treat the comparison as indicative.
+### Exact PR #2877 PHerc0841 benchmark (9.366 um, 60,213 points, all 3 segments)
+
+`scripts/run_pr2877_exact_benchmark.py` runs the exact `surface_benchmark` query set and Mann-Whitney ROC-AUC scorer from `ScrollPrize/villa` PR #2877 (DeepakEz) across all three held-out PHerc0841 segments (`30,905 + 18,750 + 10,558 = 60,213` strict validation points, normal offsets `-4..+4` voxels at `9.366 um`), predicting only inside global-grid `256^3` crops (`stride=192`, `163` active crops, `13.52 s/crop` on an NVIDIA L4) with no mesh input (`eval/pr2877_pherc0841_exact.json`):
+
+| Segment | Points | `stos` (PR #2877) band-max | Bridge + `argus-v3` (`offset=0`) at-point | Bridge + `argus-v3` (`offset=0`) band-max | `reader-v3` on surface mesh (PR #2877) |
+| :--- | ---: | :---: | :---: | :---: | :---: |
+| `20260220213127-w00` | 30,905 | 0.4950 | 0.7001 | **0.8179** | 0.9140 |
+| `20260220214732` | 18,750 | 0.5500 | 0.7875 | **0.8380** | 0.8790 |
+| `20260221022814` | 10,558 | 0.5920 | 0.7633 | **0.7791** | 0.8300 |
+| **3-segment macro mean** | **60,213** | **0.5460** (`0.5500` point) | **0.7503** | **0.8117** (`+0.2657` vs `stos`) | **0.8750** |
+
+### Internal two-segment harness and reader comparison
+
+Prior to the exact PR #2877 rerun above, reader choice and inter-wrap bleed were compared on our own two-segment evaluation harness (segments `213127` and `022814`, `60,200` sampled points, `9.366 um`, `offset=0`):
 
 ### PHerc0841 (fully unseen, 9.366 um, 60,200 points, segments 213127 and 022814, offset 0)
 
@@ -99,9 +112,14 @@ The tests run on CPU with synthetic volumes; no network or GPU is needed.
 
 ## Usage
 
-Single crop or z-ROI with the bridge:
+Single crop or z-ROI with the bridge (if no umbilicus file exists yet for a volume, precompute one offline first with `--estimate-umbilicus-out`):
 
 ```bash
+python colab_jobs/run_p3_crop_recto_25d_bridge.py \
+  --volume /path/to/scroll_masked.zarr \
+  --voxel-um 9.366 \
+  --estimate-umbilicus-out predictions/umbilicus.json
+
 python colab_jobs/run_p3_crop_recto_25d_bridge.py \
   --volume /path/to/scroll_masked.zarr \
   --umbilicus configs/umbilicus/PHerc0841__20250821151531.json \
@@ -114,6 +132,15 @@ python colab_jobs/run_p3_crop_recto_25d_bridge.py \
   --normal-nms-radius 1.5 \
   --output-tif predictions/bridge_ink_prob_8000_8256.tif \
   --export-training-manifest predictions/training_regions_manifest.json
+```
+
+Exact PR #2877 PHerc0841 benchmark (60,213 points across all three segments):
+
+```bash
+python scripts/run_pr2877_exact_benchmark.py --self-check
+python scripts/run_pr2877_exact_benchmark.py \
+  --reader-models argus-v3 --stock-foliation-step 4.0 --depth-offsets=0 \
+  --out eval/pr2877_pherc0841_exact.json --out-md eval/pr2877_pherc0841_exact.md
 ```
 
 Clean-holdout benchmark and showcase renders:
@@ -150,6 +177,8 @@ src/recto_stos/
   infer_3d_crop.py       <= 2.5 mm z-ROI inference, tiling, OME-Zarr / TIFF writers
   eval_benchmark.py      band-max AUC and bleed metrics
 colab_jobs/              Colab runners for the bridge, the showcase/benchmark and distillation
+scripts/                 standalone exact PR #2877 PHerc0841 60,213-point evaluator
+eval/                    saved exact PR #2877 PHerc0841 benchmark output JSON
 configs/umbilicus/       precomputed umbilicus files for the four public eval volumes
 tests/                   CPU unit tests
 ```

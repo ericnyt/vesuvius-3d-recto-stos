@@ -403,19 +403,29 @@ def validate_training_region_non_reserved(
 
 
 def default_stos9um_training_regions() -> list[TrainingRegionRecord]:
-    """Return the exact non-reserved training volume coordinates for stos-9um and CropRecto25DBridge."""
+    """Return exact non-reserved L0 training volume coordinates for 2.5D readers and stos-9um.
+
+    Covers all 14 non-GP source volumes across both domenicor046/reader-v2-labels (70 native
+    8-9 um segments across 6 non-GP scrolls) and official scrollprize/datasets ink_9um (29
+    segments: 24 aligned 2.4 um + 5 native 9.362 um across 4 non-GP scrolls), plus non-reserved
+    cross-frame distillation slabs (0/13 GP-2027 volumes).
+    """
     p = _SCROLL_PREFIX
     return [
-        TrainingRegionRecord(f"{p}1667", "20251217075048", 2.399, 0.0, 24000.0, 0.0, 15229.0, 0.0, 15229.0, 0, None, "MIT", "pherc1667-two-faced train split z_L0 < 24000"),
-        TrainingRegionRecord(f"{p}0139", "20250728140407", 9.362, 0.0, 19239.0, 0.0, 6628.0, 0.0, 6628.0, 0, None, "MIT", "Tier A1 w030-w052 (excluding held-out w055-w059)"),
-        TrainingRegionRecord(f"{p}Paris4", "20260411134726", 2.400, 0.0, 75784.0, 0.0, 32693.0, 0.0, 32693.0, 0, None, "MIT", "non-reserved open-data volume"),
-        TrainingRegionRecord(f"{p}0814", "20260309142202", 2.399, 0.0, 74568.0, 0.0, 23891.0, 0.0, 23891.0, 0, None, "MIT", "non-reserved open-data volume + Tier A1"),
-        TrainingRegionRecord(f"{p}0009B", "20250521125136", 8.640, 0.0, 7278.0, 0.0, 7065.0, 0.0, 7065.0, 0, None, "MIT", "Tier A1 excluding held-out p9b_642 and p9b_639"),
-        TrainingRegionRecord(f"{p}0500P2", "20250526151718", 2.215, 0.0, 28096.0, 0.0, 18209.0, 0.0, 18209.0, 0, None, "MIT", "non-reserved open-data volume + Tier A1"),
-        TrainingRegionRecord(f"{p}0172", "20241024131838", 7.910, 0.0, 13600.0, 0.0, 7800.0, 0.0, 7800.0, 0, None, "MIT", "Tier A1 w087 and w068"),
-        TrainingRegionRecord(f"{p}0343P", "20250521134555", 8.640, 0.0, 14800.0, 0.0, 7600.0, 0.0, 7600.0, 0, None, "MIT", "Tier A1 SHA256-pinned MIT segment"),
-        TrainingRegionRecord(f"{p}1451", "20250521151225", 8.640, 0.0, 16200.0, 0.0, 8200.0, 0.0, 8200.0, 0, None, "MIT", "Pipeline H cross-frame 2.4um-to-8.64um transfer"),
-        TrainingRegionRecord(f"{p}0846A", "20250728152254", 9.362, 1889.0, 5773.0, 0.0, 7900.0, 0.0, 7900.0, 0, None, "MIT", "Tier A2 unencrypted MIT segment + Pipeline H"),
+        TrainingRegionRecord(f"{p}1667", "20251217075048", 2.399, 0.0, 24000.0, 0.0, 15229.0, 0.0, 15229.0, 0, None, "MIT", "scrollprize/datasets ink_9um aligned (6 segs) + pherc1667 train split z_L0 <= 24000 (0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}0139", "20250728140407", 9.362, 0.0, 19239.0, 0.0, 6628.0, 0.0, 6628.0, 0, None, "MIT", "reader-v2-labels (20 native segs) + ink_9um native9 (5 segs), excluding held-out w047 and w055-w059"),
+        TrainingRegionRecord(f"{p}0139", "20260102150214", 2.399, 0.0, 76953.0, 0.0, 26511.0, 0.0, 26511.0, 0, None, "MIT", "scrollprize/datasets ink_9um aligned (9 segs) + reader-v2-labels 2.399 um teacher maps (0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}Paris4", "20260411134726", 2.400, 0.0, 75784.0, 0.0, 32693.0, 0.0, 32693.0, 0, None, "MIT", "scrollprize/datasets ink_9um aligned (8 segs w00-w03, w05-w07, w09; 0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}0814", "20260309142202", 2.399, 0.0, 74568.0, 0.0, 23891.0, 0.0, 23891.0, 0, None, "MIT", "scrollprize/datasets ink_9um aligned (46527) + reader-v2-labels 2.399 um teacher maps (0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}0814", "20250804134230", 9.362, 0.0, 19390.0, 0.0, 5784.0, 0.0, 5784.0, 0, None, "MIT", "reader-v2-labels (8 native 9.362 um segs) + argus-v3 46527 scan-transfer target (0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}0009B", "20250521125136", 8.640, 0.0, 9598.0, 0.0, 7837.0, 0.0, 7837.0, 0, None, "MIT", "reader-v2-labels (14 native 8.640 um segs); StosNet excludes held-out p9b_642 and p9b_639"),
+        TrainingRegionRecord(f"{p}0009B", "20250820154339", 2.401, 0.0, 29112.0, 0.0, 28259.0, 0.0, 28259.0, 0, None, "MIT", "reader-v2-labels 2.401 um fine-scan teacher maps for PHerc0009B (0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}0500P2", "20250526151718", 2.215, 0.0, 28096.0, 0.0, 18209.0, 0.0, 18209.0, 0, None, "MIT", "reader-v2-labels 2.215 um fine-scan teacher maps for PHerc0500P2 (0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}0500P2", "20250820143440", 9.362, 0.0, 7057.0, 0.0, 4196.0, 0.0, 4196.0, 0, None, "MIT", "reader-v2-labels (18 native 9.362 um segs on PHerc0500P2; 0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}0172", "20241024131838", 7.910, 0.0, 21000.0, 0.0, 6700.0, 0.0, 9100.0, 0, None, "MIT", "reader-v2-labels (4 native 7.910 um segs w062, w078, w079, w080; 0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}0343P", "20250521134555", 8.640, 0.0, 5398.0, 0.0, 5057.0, 0.0, 5057.0, 0, None, "MIT", "reader-v2-labels (6 native 8.640 um segs on PHerc0343P L0 Z=5398; 0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}1451", "20250521151225", 8.640, 1450.0, 10176.0, 0.0, 5815.0, 0.0, 5815.0, 0, None, "MIT", "Non-reserved lower coherent slab z_L0 in [1450, 10176] (0 GP-2027 overlap)"),
+        TrainingRegionRecord(f"{p}0846A", "20250728152254", 9.362, 512.0, 9200.0, 0.0, 7726.0, 0.0, 7726.0, 0, None, "MIT", "Non-reserved lower-2/3 slab z_L0 in [512, 9200] (0 GP-2027 overlap)"),
     ]
 
 
@@ -565,7 +575,19 @@ class UmbilicusCurve:
 
     @classmethod
     def load(cls, path_or_payload: str | Path | Mapping[str, Any] | Sequence[Any]) -> UmbilicusCurve:
-        """Load VC3D vc_gen_umbilicus JSON, points_zyx JSON, CSV, or whitespace-delimited TXT."""
+        """Load VC3D vc_gen_umbilicus / UmbilicusFile JSON, points_zyx JSON, CSV, or TXT.
+
+        Follows upstream ScrollPrize/villa vc_object_store/src/UmbilicusFile.cpp and
+        vc_gen_umbilicus.cpp conventions:
+          - Headerless 3-column TXT/CSV lines and JSON 3-element list triples [a, b, c]
+            are ordered [z, y, x] unless an explicit header or key ('points_xyz',
+            metadata.point_order == 'xyz') specifies [x, y, z].
+          - JSON point objects {'x': ..., 'y': ..., 'z': ...} are keyed by axis name.
+          - vc_gen_umbilicus already divides control_points by metadata.coordinate_scale
+            into L0 base-volume voxels before writing JSON, so metadata.coordinate_scale
+            is NOT multiplied onto coordinates unless metadata.coordinates_are_downscaled
+            is explicitly True.
+        """
         source_name = "payload"
         if isinstance(path_or_payload, (str, Path)):
             p = Path(path_or_payload)
@@ -578,23 +600,38 @@ class UmbilicusCurve:
                 if not lines:
                     raise ValueError(f"Empty umbilicus file: {p}")
                 header_tokens = [t.strip().lower() for t in re.split(r"[,\s]+", lines[0]) if t.strip()]
-                is_zyx_header = header_tokens[:3] == ["z", "y", "x"]
                 has_alpha = any(any(c.isalpha() for c in tok) for tok in header_tokens)
                 data_lines = lines[1:] if has_alpha else lines
+                use_vol_cols = (
+                    has_alpha
+                    and "volume_x" in header_tokens
+                    and "volume_y" in header_tokens
+                    and "volume_z" in header_tokens
+                )
+                is_xyz_header = has_alpha and header_tokens[:3] == ["x", "y", "z"]
+                ix_vx = header_tokens.index("volume_x") if use_vol_cols else -1
+                ix_vy = header_tokens.index("volume_y") if use_vol_cols else -1
+                ix_vz = header_tokens.index("volume_z") if use_vol_cols else -1
                 zs, ys, xs = [], [], []
                 for ln in data_lines:
                     parts = [float(v) for v in re.split(r"[,\s]+", ln) if v]
                     if len(parts) < 3:
                         continue
-                    if is_zyx_header:
-                        zs.append(parts[0])
-                        ys.append(parts[1])
-                        xs.append(parts[2])
-                    else:
-                        # VC3D umbilicus.txt / .csv convention is x, y, z.
+                    if use_vol_cols:
+                        if max(ix_vx, ix_vy, ix_vz) >= len(parts):
+                            continue
+                        xs.append(parts[ix_vx])
+                        ys.append(parts[ix_vy])
+                        zs.append(parts[ix_vz])
+                    elif is_xyz_header:
                         xs.append(parts[0])
                         ys.append(parts[1])
                         zs.append(parts[2])
+                    else:
+                        # Upstream UmbilicusFile.cpp readTextPoints convention is z, y, x per line.
+                        zs.append(parts[0])
+                        ys.append(parts[1])
+                        xs.append(parts[2])
                 if len(zs) < 1:
                     raise ValueError(f"No valid 3D points parsed from {p}")
                 return cls._from_unsorted_zyx(np.asarray(zs), np.asarray(ys), np.asarray(xs), source=source_name)
@@ -602,14 +639,25 @@ class UmbilicusCurve:
             payload = path_or_payload
 
         coord_scale = 1.0
-        is_zyx_list = False
+        is_xyz_list = False
         if isinstance(payload, Mapping):
             meta = payload.get("metadata")
             if isinstance(meta, Mapping):
-                coord_scale = float(meta.get("coordinate_scale", 1.0))
+                point_order = str(meta.get("point_order", "")).strip().lower()
+                if point_order == "xyz":
+                    is_xyz_list = True
+                if bool(meta.get("coordinates_are_downscaled", False)):
+                    raw_cs = float(meta.get("coordinate_scale", 1.0))
+                    if raw_cs != 1.0:
+                        coord_scale = raw_cs
+                    else:
+                        coord_scale = float(1 << max(0, int(meta.get("coordinate_level", 0))))
             if "points_zyx" in payload:
                 raw_pts = payload["points_zyx"]
-                is_zyx_list = True
+                is_xyz_list = False
+            elif "points_xyz" in payload:
+                raw_pts = payload["points_xyz"]
+                is_xyz_list = True
             elif "control_points" in payload:
                 raw_pts = payload["control_points"]
             elif "points" in payload:
@@ -618,7 +666,7 @@ class UmbilicusCurve:
                 raw_pts = payload["umbilicus"]
             else:
                 raise ValueError(f"Unrecognized umbilicus mapping keys: {tuple(payload.keys())}")
-        elif isinstance(payload, Sequence):
+        elif isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)):
             raw_pts = payload
         else:
             raise ValueError(f"Unsupported umbilicus payload type: {type(payload).__name__}")
@@ -634,15 +682,16 @@ class UmbilicusCurve:
                 xs_l.append(float(item["x"]) * coord_scale)
                 ys_l.append(float(item["y"]) * coord_scale)
                 zs_l.append(float(item["z"]) * coord_scale)
-            elif isinstance(item, Sequence) and len(item) >= 3:
-                if is_zyx_list:
-                    zs_l.append(float(item[0]) * coord_scale)
-                    ys_l.append(float(item[1]) * coord_scale)
-                    xs_l.append(float(item[2]) * coord_scale)
-                else:
+            elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)) and len(item) >= 3:
+                if is_xyz_list:
                     xs_l.append(float(item[0]) * coord_scale)
                     ys_l.append(float(item[1]) * coord_scale)
                     zs_l.append(float(item[2]) * coord_scale)
+                else:
+                    # Upstream UmbilicusFile.cpp readJsonFile array entry order is [z, y, x].
+                    zs_l.append(float(item[0]) * coord_scale)
+                    ys_l.append(float(item[1]) * coord_scale)
+                    xs_l.append(float(item[2]) * coord_scale)
             else:
                 raise ValueError(f"Invalid umbilicus point entry: {item!r}")
 

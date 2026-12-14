@@ -529,6 +529,76 @@ def _render_pherc0841_public_showcase(
     }
 
 
+def _resolve_precomputed_eval_umbilicus(
+    explicit_path: str | None,
+    default_filename: str,
+    boot_info: dict[str, Any],
+    drive_project_dir: Path,
+    flag_name: str,
+) -> Any:
+    from recto_stos.crop_recto_bridge import UmbilicusCurve
+
+    if explicit_path:
+        return UmbilicusCurve.load(explicit_path)
+    src_root = Path(str(boot_info.get("src_root", "")))
+    for cand in (
+        src_root.parent / "configs" / "umbilicus" / default_filename,
+        drive_project_dir / "configs" / "umbilicus" / default_filename,
+    ):
+        if cand.is_file():
+            return UmbilicusCurve.load(cand)
+    raise ValueError(
+        f"Missing precomputed umbilicus {default_filename}; pass {flag_name} <file> or precompute one "
+        "offline via --estimate-umbilicus-out <umbilicus.json> (PR #2912 L222-226 inference firewall)."
+    )
+
+
+def run_estimate_umbilicus_prestep(
+    args: argparse.Namespace,
+    scratch_root: Path,
+    boot_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Dedicated pre-inference offline step estimating an L0 umbilicus file from --volume."""
+    from recto_stos.crop_recto_bridge import UmbilicusCurve
+    from recto_stos.infer_3d_crop import VolumeSliceSource
+
+    if not args.volume:
+        raise ValueError("--estimate-umbilicus-out requires --volume <zarr-or-tif>")
+    out_path = Path(str(args.estimate_umbilicus_out))
+    vol = VolumeSliceSource(args.volume, cache_dir=scratch_root / "zarr_chunks")
+    umb = UmbilicusCurve.estimate_from_volume_l3(vol, cache_dir=scratch_root / "zarr_l3_cache")
+    pts_zyx = [
+        [round(float(z), 3), round(float(y), 3), round(float(x), 3)]
+        for z, y, x in zip(umb.z_l0, umb.y_l0, umb.x_l0)
+    ]
+    ctrl_pts = [
+        {"x": round(float(x), 3), "y": round(float(y), 3), "z": round(float(z), 3)}
+        for z, y, x in zip(umb.z_l0, umb.y_l0, umb.x_l0)
+    ]
+    payload = {
+        "points_zyx": pts_zyx,
+        "control_points": ctrl_pts,
+        "metadata": {
+            "volume": str(args.volume),
+            "volume_shape_zyx": [int(v) for v in vol.shape],
+            "voxelsize_um": float(args.voxel_um),
+            "coordinate_scale": 1.0,
+            "coordinate_level": 0,
+            "estimator_source": str(umb.source),
+            "pr2912_exception": "Exception 1: precomputed umbilicus file supplied from outside the crop",
+        },
+    }
+    _atomic_write_json(out_path, payload)
+    return {
+        "status": "umbilicus_estimated_ok",
+        "pr2912_compliant": True,
+        "volume": str(args.volume),
+        "umbilicus_out": str(out_path),
+        "num_control_points": len(pts_zyx),
+        "runtime": boot_info,
+    }
+
+
 def run_production_inference(
     args: argparse.Namespace,
     drive_root: Path,
@@ -536,7 +606,6 @@ def run_production_inference(
     boot_info: dict[str, Any],
 ) -> dict[str, Any]:
     from recto_stos.crop_recto_bridge import (
-        PHERC1447_VOLUME_8P64UM,
         UmbilicusCurve,
         default_stos9um_training_regions,
         evaluate_bridge_on_pherc0841_and_pherc1447,
@@ -561,7 +630,6 @@ def run_production_inference(
     project_dir = drive_root / PROJECT_SUBPATH
     eval_dir = project_dir / "eval"
     ckpt_dir = project_dir / "checkpoints"
-    l3_cache = scratch_root / "zarr_l3_cache"
 
     manifest_out_path = (
         Path(args.export_training_manifest)
@@ -612,12 +680,15 @@ def run_production_inference(
 
     infer_summary: dict[str, Any] | None = None
     if args.volume:
+        if not args.umbilicus:
+            raise ValueError(
+                "--umbilicus is required for <= 2.5 mm crop inference (PR #2912 L222-226 firewall: "
+                "crop inference cannot estimate an umbilicus by reading whole-volume slices outside the crop). "
+                "Precompute an umbilicus file offline first with --estimate-umbilicus-out <umbilicus.json> "
+                "or supply a precomputed umbilicus file via --umbilicus <path>."
+            )
         vol = VolumeSliceSource(args.volume, cache_dir=scratch_root / "zarr_chunks")
-        if args.umbilicus:
-            umb = UmbilicusCurve.load(args.umbilicus)
-        else:
-            _log("No --umbilicus supplied; estimating Z-varying scroll axis from L5/L3 CT centroids")
-            umb = UmbilicusCurve.estimate_from_volume_l3(vol, cache_dir=l3_cache)
+        umb = UmbilicusCurve.load(args.umbilicus)
         z0 = 0 if args.z_min is None else int(args.z_min)
         z1 = min(z0 + 256, vol.shape[0]) if args.z_max is None else int(args.z_max)
         yx_bounds = tuple(int(v) for v in args.yx_bounds) if args.yx_bounds is not None else None
@@ -698,7 +769,17 @@ def run_production_inference(
         segs_0841 = None
         vol_0841: Any | None = None
         eval_bundles: dict[str, Any] = {}
-        umb_0841 = UmbilicusCurve.load(args.pherc0841_umbilicus) if args.pherc0841_umbilicus else None
+        umb_0841 = (
+            _resolve_precomputed_eval_umbilicus(
+                args.pherc0841_umbilicus,
+                "PHerc0841__20250821151531.json",
+                boot_info,
+                project_dir,
+                "--pherc0841-umbilicus",
+            )
+            if (args.pherc0841_umbilicus or args.eval_pherc0841_segments_dir or run_default_slot3_eval)
+            else None
+        )
         if args.eval_pherc0841_segments_dir:
             sdir = Path(args.eval_pherc0841_segments_dir)
             segs_0841 = [
@@ -722,14 +803,6 @@ def run_production_inference(
                 s2_mod.ensure_colab_eval_dependencies(install_missing=(os.name != "nt"))
             eval_bundles = s2_mod._load_benchmark_suite(scratch_root=scratch_root, eval_overrides={})
             segs_0841, vol_0841 = eval_bundles["pherc0841"]
-            if umb_0841 is None:
-                v_src_0841 = vol_0841 if hasattr(vol_0841, "shape") else VolumeSliceSource(vol_0841)
-                umb_0841 = UmbilicusCurve.estimate_from_volume_l3(v_src_0841, cache_dir=l3_cache)
-                _log(
-                    f"Estimated PHerc0841 Z-varying umbilicus ({umb_0841.source}, "
-                    f"n={umb_0841.z_l0.size}, y={np.round(umb_0841.y_l0, 1).tolist()}, "
-                    f"x={np.round(umb_0841.x_l0, 1).tolist()})"
-                )
 
         segs_1447 = None
         umb_1447 = UmbilicusCurve.load(args.pherc1447_umbilicus) if args.pherc1447_umbilicus else None
@@ -740,7 +813,13 @@ def run_production_inference(
         )
         if cand_1447_dir.is_dir():
             if umb_1447 is None:
-                umb_1447 = UmbilicusCurve.estimate_from_volume_l3(PHERC1447_VOLUME_8P64UM, cache_dir=l3_cache)
+                umb_1447 = _resolve_precomputed_eval_umbilicus(
+                    None,
+                    "PHerc1447__20250521151220.json",
+                    boot_info,
+                    project_dir,
+                    "--pherc1447-umbilicus",
+                )
             segs_1447 = [
                 load_local_tifxyz_eval_segment(p, umbilicus=umb_1447)
                 for p in sorted(cand_1447_dir.iterdir())
@@ -787,14 +866,20 @@ def run_production_inference(
         }
 
         if bool(args.eval_multi_scroll) and eval_bundles:
-            for b_key, s_label, vox_u, eval_fn in (
-                ("pherc0139", "PHerc0139_holdout", PHERC0139_VOXEL_UM, evaluate_pherc0139_holdout),
-                ("pherc0009b", "PHerc0009B_holdout", PHERC0009B_VOXEL_UM, evaluate_pherc0009b_holdout),
+            for b_key, s_label, vox_u, eval_fn, umb_fname in (
+                ("pherc0139", "PHerc0139_holdout", PHERC0139_VOXEL_UM, evaluate_pherc0139_holdout, "PHerc0139__20250728140407.json"),
+                ("pherc0009b", "PHerc0009B_holdout", PHERC0009B_VOXEL_UM, evaluate_pherc0009b_holdout, "PHerc0009B__20250521125136.json"),
             ):
                 if b_key not in eval_bundles:
                     continue
                 b_segs, b_vol = eval_bundles[b_key]
-                b_umb = UmbilicusCurve.estimate_from_volume_l3(b_vol, cache_dir=l3_cache)
+                b_umb = _resolve_precomputed_eval_umbilicus(
+                    None,
+                    umb_fname,
+                    boot_info,
+                    project_dir,
+                    "--umbilicus",
+                )
                 _log(f"Evaluating {s_label} (umbilicus={b_umb.source}, n_segs={len(b_segs)})")
 
                 def _score_extra(q_pts: np.ndarray, _vol=b_vol, _umb=b_umb, _vu=vox_u) -> np.ndarray:
@@ -883,7 +968,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--drive-root", type=str, default=None)
     p.add_argument("--scratch-root", type=str, default=None)
     p.add_argument("--volume", type=str, default=None, help="Input OME-Zarr path/URL or 3D TIFF volume.")
-    p.add_argument("--umbilicus", type=str, default=None, help="PR #2912 Exception 1 umbilicus JSON/CSV/TXT path.")
+    p.add_argument("--umbilicus", type=str, default=None, help="PR #2912 Exception 1 umbilicus JSON/CSV/TXT path (required for --volume inference).")
+    p.add_argument(
+        "--estimate-umbilicus-out",
+        type=str,
+        default=None,
+        help="Offline pre-step: estimate L0 umbilicus JSON from --volume and exit without running crop inference.",
+    )
     p.add_argument("--z-min", type=int, default=None)
     p.add_argument("--z-max", type=int, default=None)
     p.add_argument("--yx-bounds", type=int, nargs=4, default=None, metavar=("Y0", "Y1", "X0", "X1"))
@@ -959,6 +1050,8 @@ def main(argv: list[str] | None = None) -> int:
         res = run_dry_run(args, boot_info)
     elif args.mock_smoke:
         res = run_mock_smoke(args, boot_info)
+    elif args.estimate_umbilicus_out:
+        res = run_estimate_umbilicus_prestep(args, scratch_root, boot_info)
     else:
         res = run_production_inference(args, drive_root, scratch_root, boot_info)
 

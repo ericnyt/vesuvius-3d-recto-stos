@@ -1,0 +1,108 @@
+{
+  "report_stem": "pr2877_pherc0841_exact",
+  "protocol": "ScrollPrize/villa PR #2877 exact PHerc0841 9.366um surface_benchmark (60,213 pts, 3 segments)",
+  "generated_utc": "2026-12-13T12:00:00.159344+00:00",
+  "device": "cuda",
+  "hardware": "NVIDIA L4 (24 GB)",
+  "config": {
+    "arms": [
+      "stock"
+    ],
+    "volume": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0841/volumes/20250821151531-9.366um-1.2m-113keV-masked.zarr",
+    "umbilicus_json": "configs/umbilicus/PHerc0841__20250821151531.json",
+    "readers_loaded": [
+      "argus-v3"
+    ],
+    "reader_weights": null,
+    "readers_skipped": [],
+    "stock_foliation_step": 4.0,
+    "foliation_axes": "auto",
+    "depth_offsets": [
+      0.0
+    ],
+    "leaf_batch_size": 16,
+    "crop_side": 256,
+    "crop_stride": 192,
+    "global_grid": true
+  },
+  "arms": {
+    "stock": {
+      "total_points": 60213,
+      "mean_at_point_auc": 0.75032,
+      "mean_band_max_auc": 0.81166,
+      "official_stos_9p366um_mean": {
+        "at_point": 0.55,
+        "band_max": 0.546,
+        "reader_v3_render": 0.875
+      },
+      "delta_band_max_vs_stos": 0.2657,
+      "segments": {
+        "20260220213127-w00": {
+          "points": 30905,
+          "ink_fraction": 0.24048,
+          "9.366um_at_point": 0.70013,
+          "9.366um_band_max": 0.81793,
+          "pr2877_stos_band_max": 0.495,
+          "pr2877_reader_v3_render": 0.914,
+          "delta_vs_stos": 0.3229,
+          "per_offset_auc": {
+            "-4": 0.6028,
+            "-3": 0.629,
+            "-2": 0.6516,
+            "-1": 0.6774,
+            "0": 0.7001,
+            "1": 0.7043,
+            "2": 0.6929,
+            "3": 0.6692,
+            "4": 0.6292
+          }
+        },
+        "20260220214732-auto_grown_20260220144552896": {
+          "points": 18750,
+          "ink_fraction": 0.32608,
+          "9.366um_at_point": 0.78754,
+          "9.366um_band_max": 0.83798,
+          "pr2877_stos_band_max": 0.55,
+          "pr2877_reader_v3_render": 0.879,
+          "delta_vs_stos": 0.288,
+          "per_offset_auc": {
+            "-4": 0.7102,
+            "-3": 0.7483,
+            "-2": 0.7711,
+            "-1": 0.7838,
+            "0": 0.7875,
+            "1": 0.7798,
+            "2": 0.762,
+            "3": 0.7229,
+            "4": 0.6549
+          }
+        },
+        "20260221022814-auto_grown_20260220174252405": {
+          "points": 10558,
+          "ink_fraction": 0.23631,
+          "9.366um_at_point": 0.76329,
+          "9.366um_band_max": 0.77906,
+          "pr2877_stos_band_max": 0.592,
+          "pr2877_reader_v3_render": 0.83,
+          "delta_vs_stos": 0.1871,
+          "per_offset_auc": {
+            "-4": 0.6779,
+            "-3": 0.7102,
+            "-2": 0.7355,
+            "-1": 0.7519,
+            "0": 0.7633,
+            "1": 0.7681,
+            "2": 0.7641,
+            "3": 0.748,
+            "4": 0.7188
+          }
+        }
+      },
+      "runtime": {
+        "active_cubes": 163,
+        "elapsed_sec": 2203.11,
+        "mean_cube_sec": 13.516
+      }
+    }
+  }
+}
