@@ -51,6 +51,13 @@ from .infer_3d_crop import (
     tile_validity_u8,
     validate_3d_crop_side,
 )
+from .streaming_volume_io import (
+    StreamingHannVolumeRunner,
+    StreamingVolumeStats,
+    build_hann_window_3d_f32,
+    stream_write_bigtiff_u8,
+    stream_write_ome_zarr_u8,
+)
 from .train_stos_9um import (
     BASE_STOS_PITCH_UM,
     StosNet,
@@ -3127,6 +3134,7 @@ def infer_crop_bridge_3d(
     weight_3d: float = 0.35,
     sheet_extractor: str = "auto",
     foliation_step_vox: float = 4.0,
+    foliation_axes: str = "legacy",
     depth_offsets: Sequence[float] | str | None = (0.0,),
     reader_weights: Sequence[float] | str | None = None,
     leaf_batch_size: int = 32,
@@ -3142,6 +3150,10 @@ def infer_crop_bridge_3d(
     if mode not in ("auto", "poisson_foliation", "nms_charts"):
         raise ValueError(f"Unsupported sheet_extractor {sheet_extractor!r}; expected auto, poisson_foliation, or nms_charts")
 
+    axes_mode = str(foliation_axes or "legacy").strip().lower()
+    if axes_mode not in ("legacy", "single", "auto", "dual", "triple"):
+        raise ValueError(f"Unsupported foliation_axes {foliation_axes!r}; expected legacy, single, auto, dual, or triple")
+
     use_poisson = (
         bool(reader_models)
         and (
@@ -3151,6 +3163,39 @@ def infer_crop_bridge_3d(
     )
     if use_poisson:
         assert reader_models is not None
+        if axes_mode != "legacy":
+            from .bridge_distill_3d import infer_multiaxis_poisson_crop_bridge_3d
+
+            ma_res = infer_multiaxis_poisson_crop_bridge_3d(
+                ct_u8_dhw,
+                crop_origin_zyx=crop_origin_zyx,
+                voxel_um=voxel_um,
+                umbilicus=umbilicus,
+                reader_models=reader_models,
+                stos_models=stos_models,
+                surface_m7_prob_dhw=surface_m7_prob_dhw,
+                cdf_lut_256=cdf_lut_256,
+                stos_upsample_factor=stos_upsample_factor,
+                stos_base_pitch_um=stos_base_pitch_um,
+                normal_nms_radius_vox=normal_nms_radius_vox,
+                foliation_step_vox=foliation_step_vox,
+                foliation_axes=axes_mode,
+                depth_offsets=depth_offsets,
+                reader_weights=reader_weights,
+                leaf_batch_size=leaf_batch_size,
+                weight_25d=weight_25d,
+                weight_3d=weight_3d,
+                tta_flips=tta_flips,
+                device=device,
+            )
+            return CropBridgeResult(
+                prob_dhw=ma_res.prob_dhw,
+                logit_dhw=ma_res.logit_dhw,
+                recto_gate_dhw=ma_res.recto_gate_dhw,
+                num_charts=ma_res.num_charts,
+                nms_voxel_count=ma_res.nms_voxel_count,
+                crop_extents_um=ma_res.crop_extents_um,
+            )
         return infer_poisson_foliation_crop_bridge_3d(
             ct_u8_dhw,
             crop_origin_zyx=crop_origin_zyx,
@@ -3274,6 +3319,7 @@ def infer_bridge_volume_z_roi(
     weight_3d: float = 0.35,
     sheet_extractor: str = "auto",
     foliation_step_vox: float = 4.0,
+    foliation_axes: str = "legacy",
     depth_offsets: Sequence[float] | str | None = (0.0,),
     reader_weights: Sequence[float] | str | None = None,
     leaf_batch_size: int = 32,
@@ -3319,13 +3365,9 @@ def infer_bridge_volume_z_roi(
     starts_x = tile_starts(x0, x1, eff_x, stride_x, global_grid=bool(global_grid), volume_stop=sx)
 
     out_shape = (z1 - z0, y1 - y0, x1 - x0)
-    tot_prob = np.zeros(out_shape, dtype=np.float64)
-    tot_w = np.zeros(out_shape, dtype=np.float64)
-
-    wz = np.hanning(eff_z + 2)[1:-1].astype(np.float64)
-    wy = np.hanning(eff_y + 2)[1:-1].astype(np.float64)
-    wx = np.hanning(eff_x + 2)[1:-1].astype(np.float64)
-    win_3d = np.maximum(wz[:, None, None] * wy[None, :, None] * wx[None, None, :], 1e-3)
+    tot_prob = np.zeros(out_shape, dtype=np.float32)
+    tot_w = np.zeros(out_shape, dtype=np.float32)
+    win_3d = build_hann_window_3d_f32((eff_z, eff_y, eff_x))
 
     cube_side = max(eff_z, eff_y, eff_x)
     n_tiles_tot = len(starts_z) * len(starts_y) * len(starts_x)
@@ -3360,6 +3402,7 @@ def infer_bridge_volume_z_roi(
                     weight_3d=weight_3d,
                     sheet_extractor=sheet_extractor,
                     foliation_step_vox=foliation_step_vox,
+                    foliation_axes=foliation_axes,
                     depth_offsets=depth_offsets,
                     reader_weights=reader_weights,
                     leaf_batch_size=leaf_batch_size,
@@ -3389,6 +3432,147 @@ def infer_bridge_volume_z_roi(
     return out.astype(np.float32)
 
 
+def stream_bridge_volume_z_roi(
+    volume_source: Any,
+    *,
+    umbilicus: UmbilicusCurve,
+    z_roi: tuple[int, int],
+    voxel_um: float,
+    yx_bounds: tuple[int, int, int, int] | None = None,
+    crop_side: int | None = None,
+    step: int | None = None,
+    reader_models: Sequence[nn.Module | Callable[[torch.Tensor], torch.Tensor]] | None = None,
+    stos_models: Sequence[StosNet] | None = None,
+    surface_m7_source: Any | None = None,
+    cdf_lut_256: np.ndarray | None = None,
+    stos_upsample_factor: int = 1,
+    stos_base_pitch_um: float = BASE_STOS_PITCH_UM,
+    normal_nms_radius_vox: float = DEFAULT_NORMAL_NMS_RADIUS_VOX,
+    weight_25d: float = 0.65,
+    weight_3d: float = 0.35,
+    sheet_extractor: str = "auto",
+    foliation_step_vox: float = 4.0,
+    foliation_axes: str = "auto",
+    depth_offsets: Sequence[float] | str | None = (0.0,),
+    reader_weights: Sequence[float] | str | None = None,
+    leaf_batch_size: int = 32,
+    global_grid: bool = False,
+    tta_flips: bool | None = None,
+    output_tif: str | Path | None = None,
+    output_zarr: str | Path | None = None,
+    overwrite_zarr: bool = True,
+    scratch_dir: str | Path | None = None,
+    force_memmap: bool = False,
+    device: str | torch.device = "cpu",
+) -> StreamingVolumeStats:
+    """Bounded-RAM streaming z-ROI / whole-scroll inference writing BigTIFF and/or OME-Zarr."""
+    vol = volume_source if isinstance(volume_source, VolumeSliceSource) else VolumeSliceSource(volume_source)
+    m7_vol = (
+        None
+        if surface_m7_source is None
+        else (surface_m7_source if isinstance(surface_m7_source, VolumeSliceSource) else VolumeSliceSource(surface_m7_source))
+    )
+    sz, sy, sx = vol.shape
+    z0, z1 = int(z_roi[0]), int(z_roi[1])
+    if z0 < 0 or z1 <= z0 or z1 > sz:
+        raise ValueError(f"Invalid z_roi [{z0}, {z1}) for volume Z={sz}")
+
+    y0, y1, x0, x1 = (0, sy, 0, sx) if yx_bounds is None else tuple(int(v) for v in yx_bounds)
+    if y0 < 0 or x0 < 0 or y1 <= y0 or x1 <= x0 or y1 > sy or x1 > sx:
+        raise ValueError(f"Invalid yx_bounds {(y0, y1, x0, x1)} for volume shape {vol.shape}")
+
+    max_vox_side = int(math.floor(MAX_PRIZE_CROP_UM / float(voxel_um)))
+    side = min(256, max_vox_side) if crop_side is None else int(crop_side)
+    validate_3d_crop_side(side, voxel_um)
+    if global_grid:
+        eff_z = min(side, sz)
+        eff_y = min(side, sy)
+        eff_x = min(side, sx)
+    else:
+        eff_z = min(side, z1 - z0)
+        eff_y = min(side, y1 - y0)
+        eff_x = min(side, x1 - x0)
+    validate_bridge_crop_shape((eff_z, eff_y, eff_x), voxel_um)
+
+    stride_z = max(1, (eff_z * 3) // 4) if step is None else min(int(step), eff_z)
+    stride_y = max(1, (eff_y * 3) // 4) if step is None else min(int(step), eff_y)
+    stride_x = max(1, (eff_x * 3) // 4) if step is None else min(int(step), eff_x)
+
+    starts_z = tile_starts(z0, z1, eff_z, stride_z, global_grid=bool(global_grid), volume_stop=sz)
+    starts_y = tile_starts(y0, y1, eff_y, stride_y, global_grid=bool(global_grid), volume_stop=sy)
+    starts_x = tile_starts(x0, x1, eff_x, stride_x, global_grid=bool(global_grid), volume_stop=sx)
+
+    cube_side = max(eff_z, eff_y, eff_x)
+    t_zroi = time.monotonic()
+
+    def _eval_tile(oz: int, oy: int, ox: int, tidx: int, ntot: int) -> np.ndarray:
+        ct_sub = vol.read_padded_cube(oz, oy, ox, cube_side)[:eff_z, :eff_y, :eff_x]
+        m7_sub = None
+        if m7_vol is not None:
+            raw_m7 = m7_vol.read_padded_cube(oz, oy, ox, cube_side)[:eff_z, :eff_y, :eff_x]
+            m7_sub = (
+                raw_m7.astype(np.float32) / 255.0
+                if raw_m7.dtype == np.uint8
+                else np.clip(raw_m7.astype(np.float32), 0.0, 1.0)
+            )
+        res = infer_crop_bridge_3d(
+            ct_sub,
+            crop_origin_zyx=(oz, oy, ox),
+            voxel_um=voxel_um,
+            umbilicus=umbilicus,
+            reader_models=reader_models,
+            stos_models=stos_models,
+            surface_m7_prob_dhw=m7_sub,
+            cdf_lut_256=cdf_lut_256,
+            stos_upsample_factor=stos_upsample_factor,
+            stos_base_pitch_um=stos_base_pitch_um,
+            normal_nms_radius_vox=normal_nms_radius_vox,
+            weight_25d=weight_25d,
+            weight_3d=weight_3d,
+            sheet_extractor=sheet_extractor,
+            foliation_step_vox=foliation_step_vox,
+            foliation_axes=foliation_axes,
+            depth_offsets=depth_offsets,
+            reader_weights=reader_weights,
+            leaf_batch_size=leaf_batch_size,
+            tta_flips=tta_flips,
+            device=device,
+        )
+        if tidx == 1 or tidx == ntot or (tidx % 4) == 0:
+            print(
+                f"[p3-crop-bridge] streaming z-ROI tile {tidx}/{ntot} "
+                f"origin=({oz},{oy},{ox}) elapsed={time.monotonic() - t_zroi:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+        return res.prob_dhw
+
+    with StreamingHannVolumeRunner(
+        z_roi=(z0, z1),
+        yx_bounds=(y0, y1, x0, x1),
+        eff_shape=(eff_z, eff_y, eff_x),
+        starts_z=starts_z,
+        starts_y=starts_y,
+        starts_x=starts_x,
+        scratch_dir=scratch_dir,
+        force_memmap=force_memmap,
+    ) as runner:
+        out_u8, stats = runner.run(_eval_tile)
+        if output_tif is not None:
+            stream_write_bigtiff_u8(output_tif, out_u8, bigtiff=True, compression="zlib")
+        if output_zarr is not None:
+            stream_write_ome_zarr_u8(
+                output_zarr,
+                out_u8,
+                voxel_um=float(voxel_um),
+                z_roi=(z0, z1),
+                yx_origin=(y0, x0),
+                overwrite=bool(overwrite_zarr),
+                scratch_dir=scratch_dir,
+            )
+        return stats
+
+
 def score_3d_points_with_bridge(
     points_zyx_N3: np.ndarray,
     *,
@@ -3408,6 +3592,7 @@ def score_3d_points_with_bridge(
     weight_3d: float = 0.35,
     sheet_extractor: str = "auto",
     foliation_step_vox: float = 4.0,
+    foliation_axes: str = "legacy",
     depth_offsets: Sequence[float] | str | None = (0.0,),
     reader_weights: Sequence[float] | str | None = None,
     leaf_batch_size: int = 32,
@@ -3467,6 +3652,7 @@ def score_3d_points_with_bridge(
             weight_3d=weight_3d,
             sheet_extractor=sheet_extractor,
             foliation_step_vox=foliation_step_vox,
+            foliation_axes=foliation_axes,
             depth_offsets=depth_offsets,
             reader_weights=reader_weights,
             leaf_batch_size=leaf_batch_size,
@@ -3602,6 +3788,7 @@ def score_3d_points_with_bridge(
             weight_3d=weight_3d,
             sheet_extractor=sheet_extractor,
             foliation_step_vox=foliation_step_vox,
+            foliation_axes=foliation_axes,
             depth_offsets=depth_offsets,
             reader_weights=reader_weights,
             leaf_batch_size=leaf_batch_size,
@@ -3749,6 +3936,7 @@ def evaluate_bridge_on_pherc0841_and_pherc1447(
     step: int | None = None,
     sheet_extractor: str = "auto",
     foliation_step_vox: float = 4.0,
+    foliation_axes: str = "legacy",
     depth_offsets: Sequence[float] | str | None = (0.0,),
     reader_weights: Sequence[float] | str | None = None,
     leaf_batch_size: int = 32,
@@ -3789,6 +3977,7 @@ def evaluate_bridge_on_pherc0841_and_pherc1447(
                 weight_3d=weight_3d,
                 sheet_extractor=sheet_extractor,
                 foliation_step_vox=foliation_step_vox,
+                foliation_axes=foliation_axes,
                 depth_offsets=depth_offsets,
                 reader_weights=reader_weights,
                 leaf_batch_size=leaf_batch_size,
@@ -3828,6 +4017,7 @@ def evaluate_bridge_on_pherc0841_and_pherc1447(
                 weight_3d=weight_3d,
                 sheet_extractor=sheet_extractor,
                 foliation_step_vox=foliation_step_vox,
+                foliation_axes=foliation_axes,
                 depth_offsets=depth_offsets,
                 reader_weights=reader_weights,
                 leaf_batch_size=leaf_batch_size,

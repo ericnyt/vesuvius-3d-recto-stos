@@ -182,14 +182,13 @@ def _select_device(requested: str) -> str:
 
 def _write_prob_tiff_u8(path: Path, prob_dhw: Any) -> Path:
     import numpy as np
-    import tifffile
+    from recto_stos.streaming_volume_io import stream_write_bigtiff_u8
 
     if _is_windows_colab_path(path):
         raise ValueError(f"Refusing Linux Colab output path on Windows: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     u8 = np.clip(np.rint(np.asarray(prob_dhw, dtype=np.float32) * 255.0), 0.0, 255.0).astype(np.uint8)
-    tifffile.imwrite(str(path), u8, compression="zlib")
-    return path
+    return stream_write_bigtiff_u8(path, u8, bigtiff=True, compression="zlib")
 
 
 def _build_synthetic_double_wrap_volume() -> tuple[Any, Any, Any, Any, Any]:
@@ -610,11 +609,11 @@ def run_production_inference(
         default_stos9um_training_regions,
         evaluate_bridge_on_pherc0841_and_pherc1447,
         export_training_regions_manifest,
-        infer_bridge_volume_z_roi,
         load_local_tifxyz_eval_segment,
         load_stos_checkpoint_or_ensemble,
         load_whitelisted_25d_reader,
         score_3d_points_with_bridge,
+        stream_bridge_volume_z_roi,
     )
     from recto_stos.eval_benchmark import (
         PHERC0009B_VOXEL_UM,
@@ -622,7 +621,7 @@ def run_production_inference(
         evaluate_pherc0009b_holdout,
         evaluate_pherc0139_holdout,
     )
-    from recto_stos.infer_3d_crop import VolumeSliceSource, write_ome_zarr_u8
+    from recto_stos.infer_3d_crop import VolumeSliceSource
     import numpy as np
 
     dev = _select_device(args.device)
@@ -693,8 +692,13 @@ def run_production_inference(
         z1 = min(z0 + 256, vol.shape[0]) if args.z_max is None else int(args.z_max)
         yx_bounds = tuple(int(v) for v in args.yx_bounds) if args.yx_bounds is not None else None
 
+        if args.output_tif and _is_windows_colab_path(Path(args.output_tif)):
+            raise ValueError(f"Refusing Linux Colab output path on Windows: {args.output_tif}")
+        if args.output_zarr and _is_windows_colab_path(Path(args.output_zarr)):
+            raise ValueError(f"Refusing Linux Colab output path on Windows: {args.output_zarr}")
+
         t_zroi_0 = time.monotonic()
-        prob_dhw = infer_bridge_volume_z_roi(
+        stream_stats = stream_bridge_volume_z_roi(
             vol,
             umbilicus=umb,
             z_roi=(z0, z1),
@@ -713,17 +717,22 @@ def run_production_inference(
             weight_3d=float(args.weight_3d),
             sheet_extractor=str(args.sheet_extractor),
             foliation_step_vox=float(args.foliation_step),
+            foliation_axes=str(args.foliation_axes),
             depth_offsets=args.depth_offsets,
             reader_weights=args.reader_weights or None,
             leaf_batch_size=int(args.leaf_batch_size),
             global_grid=bool(args.global_grid),
+            output_tif=Path(args.output_tif) if args.output_tif else None,
+            output_zarr=Path(args.output_zarr) if args.output_zarr else None,
+            overwrite_zarr=True,
+            scratch_dir=scratch_root / "zroi_stream",
             device=dev,
         )
         zroi_elapsed_s = max(time.monotonic() - t_zroi_0, 1e-6)
         vol_mm3 = (
-            float(prob_dhw.shape[0])
-            * float(prob_dhw.shape[1])
-            * float(prob_dhw.shape[2])
+            float(stream_stats.output_shape[0])
+            * float(stream_stats.output_shape[1])
+            * float(stream_stats.output_shape[2])
             * ((float(args.voxel_um) / 1000.0) ** 3)
         )
         infer_summary = {
@@ -731,28 +740,22 @@ def run_production_inference(
             "umbilicus_source": umb.source,
             "z_roi": [z0, z1],
             "yx_bounds": list(yx_bounds) if yx_bounds is not None else None,
-            "output_shape": list(prob_dhw.shape),
+            "output_shape": list(stream_stats.output_shape),
             "volume_mm3": round(vol_mm3, 4),
             "elapsed_s": round(zroi_elapsed_s, 3),
             "throughput_mm3_per_min": round(vol_mm3 / (zroi_elapsed_s / 60.0), 4),
-            "prob_max": round(float(prob_dhw.max()), 5),
-            "prob_p995": round(float(np.percentile(prob_dhw, 99.5)), 5),
+            "prob_max": stream_stats.prob_max,
+            "prob_p995": stream_stats.prob_p995,
+            "tiles_evaluated": stream_stats.tiles_evaluated,
+            "used_disk_memmap": stream_stats.used_disk_memmap,
             "sheet_extractor": str(args.sheet_extractor),
             "foliation_step_vox": float(args.foliation_step),
+            "foliation_axes": str(args.foliation_axes),
         }
         if args.output_tif:
-            out_tif = _write_prob_tiff_u8(Path(args.output_tif), prob_dhw)
-            infer_summary["output_tif"] = str(out_tif)
+            infer_summary["output_tif"] = str(Path(args.output_tif))
         if args.output_zarr:
-            u8 = np.clip(np.rint(prob_dhw * 255.0), 0.0, 255.0).astype(np.uint8)
-            out_z = write_ome_zarr_u8(
-                args.output_zarr,
-                u8,
-                voxel_um=float(args.voxel_um),
-                z_roi=(z0, z1),
-                overwrite=True,
-            )
-            infer_summary["output_zarr"] = str(out_z)
+            infer_summary["output_zarr"] = str(Path(args.output_zarr))
         if args.report_name:
             zroi_report = eval_dir / f"{str(args.report_name).strip()}.json"
             _atomic_write_json(zroi_report, infer_summary)
@@ -800,7 +803,7 @@ def run_production_inference(
 
             s2_mod = importlib.import_module("p3_eval_io")
             if hasattr(s2_mod, "ensure_colab_eval_dependencies"):
-                s2_mod.ensure_colab_eval_dependencies(install_missing=(os.name != "nt"))
+                s2_mod.ensure_colab_eval_dependencies(install_missing=bool(args.install_missing_deps))
             eval_bundles = s2_mod._load_benchmark_suite(scratch_root=scratch_root, eval_overrides={})
             segs_0841, vol_0841 = eval_bundles["pherc0841"]
 
@@ -844,6 +847,7 @@ def run_production_inference(
             step=args.step,
             sheet_extractor=str(args.sheet_extractor),
             foliation_step_vox=float(args.foliation_step),
+            foliation_axes=str(args.foliation_axes),
             depth_offsets=args.depth_offsets,
             reader_weights=args.reader_weights or None,
             leaf_batch_size=int(args.leaf_batch_size),
@@ -859,6 +863,7 @@ def run_production_inference(
             "stos_ckpt": str(resolved_stos_ckpt) if resolved_stos_ckpt is not None else None,
             "sheet_extractor": str(args.sheet_extractor),
             "foliation_step_vox": float(args.foliation_step),
+            "foliation_axes": str(args.foliation_axes),
             "normal_nms_radius_vox": float(args.normal_nms_radius),
             "weight_25d": float(args.weight_25d),
             "weight_3d": float(args.weight_3d),
@@ -900,6 +905,7 @@ def run_production_inference(
                         weight_3d=float(args.weight_3d),
                         sheet_extractor=str(args.sheet_extractor),
                         foliation_step_vox=float(args.foliation_step),
+                        foliation_axes=str(args.foliation_axes),
                         depth_offsets=args.depth_offsets,
                         reader_weights=args.reader_weights or None,
                         leaf_batch_size=int(args.leaf_batch_size),
@@ -991,6 +997,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--surface-m7-volume", type=str, default=None)
     p.add_argument("--sheet-extractor", type=str, default="auto", choices=("auto", "poisson_foliation", "nms_charts"))
     p.add_argument("--foliation-step", type=float, default=4.0, help="Poisson foliation leaf spacing in voxels.")
+    p.add_argument(
+        "--foliation-axes",
+        type=str,
+        default="auto",
+        choices=("auto", "single", "dual", "triple", "legacy"),
+        help="Multi-axis foliation solver mode for curved inner wraps.",
+    )
+    p.add_argument(
+        "--install-missing-deps",
+        action="store_true",
+        help="Opt-in runtime pip install for missing optional Colab eval wheels.",
+    )
     p.add_argument("--normal-nms-radius", type=float, default=1.5)
     p.add_argument("--weight-25d", type=float, default=0.65)
     p.add_argument("--weight-3d", type=float, default=0.35)

@@ -14,7 +14,7 @@ The core is `CropRecto25DBridge` (`src/recto_stos/crop_recto_bridge.py`, `src/re
 
 1. **Sheet field.** A 3D CT structure tensor gives local sheet normals. The umbilicus file (PR #2912 Exception 1) gives an inward radial direction, which fixes the normal sign so it always points from verso to recto.
 2. **3D Poisson foliation.** The normal field is integrated into a scalar potential `phi` by solving `min ||grad(phi) - n||^2` with Neumann boundaries through an exact 3D DCT-II solve. Level sets of `phi` are smooth sheet-following leaves through the crop; they are spaced every `--foliation-step` voxels (default 4.0). With `--foliation-axes auto` the solve is run along the dominant axes for curved inner wraps.
-3. **2.5D reading on the leaves.** Each leaf is resampled into a 32-slice CDF-matched tangent slab and read by whitelisted MIT 2.5D readers. Leaves are scored in GPU batches (`--leaf-batch-size`, bf16 autocast on CUDA). `--depth-offsets=-2,0,2` reads each leaf at three offsets along the normal and averages the logits.
+3. **2.5D reading on the leaves.** Each leaf is resampled into a 17-slice (or 32-slice on chart fallback) tangent slab with robust MAD standardization and read by whitelisted MIT 2.5D readers. Leaves are scored in GPU batches (`--leaf-batch-size`, bf16 autocast on CUDA). `--depth-offsets=-2,0,2` reads each leaf at three offsets along the normal and averages the logits.
 4. **Splat back to 3D.** Leaf predictions are written back to voxels with a directional normal-peak NMS of radius 1.5 voxels, so a voxel only takes the prediction from the nearest sheet along its normal. This is what keeps ink from bleeding into the next wrap.
 5. **Tiling.** Adjacent crops are combined only by overlap weighting (PR #2912 Exception 2). `--global-grid` snaps tile starts to a whole-volume lattice so results do not depend on where a z-ROI starts. This is the same idea as the upstream `stos infer --global-grid` in open PR #2983 (evilaliv3); here it is applied to the foliation bridge.
 
@@ -128,7 +128,7 @@ python colab_jobs/run_p3_crop_recto_25d_bridge.py \
   --reader-models argus-v3 \
   --depth-offsets=-2,0,2 \
   --global-grid \
-  --sheet-extractor poisson_foliation --foliation-step 4.0 \
+  --sheet-extractor poisson_foliation --foliation-step 4.0 --foliation-axes auto \
   --normal-nms-radius 1.5 \
   --output-tif predictions/bridge_ink_prob_8000_8256.tif \
   --export-training-manifest predictions/training_regions_manifest.json
@@ -174,8 +174,9 @@ src/recto_stos/
   crop_recto_bridge.py   umbilicus frame, sheet field, Poisson foliation, leaf reading, normal NMS, reserved-zone guard
   bridge_distill_3d.py   multi-axis foliation bridge, teacher cube harvest, 3D student distillation, benchmarks
   train_stos_9um.py      StosNet 3D model with spacing-conditioned norms
-  infer_3d_crop.py       <= 2.5 mm z-ROI inference, tiling, OME-Zarr / TIFF writers
-  eval_benchmark.py      band-max AUC and bleed metrics
+  infer_3d_crop.py        <= 2.5 mm z-ROI inference, tiling, OME-Zarr / BigTIFF writers
+  streaming_volume_io.py  bounded-RAM 3D Hann streaming accumulator, BigTIFF & multiscale OME-Zarr writers
+  eval_benchmark.py       band-max AUC and bleed metrics
 colab_jobs/              Colab runners for the bridge, the showcase/benchmark and distillation
 scripts/                 standalone exact PR #2877 PHerc0841 60,213-point evaluator
 eval/                    saved exact PR #2877 PHerc0841 benchmark output JSON

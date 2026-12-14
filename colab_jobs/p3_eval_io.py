@@ -45,7 +45,6 @@ COLAB_EVAL_PIP_DEPS: tuple[tuple[str, str], ...] = (
     ("numcodecs", "numcodecs>=0.12"),
     ("tifffile", "tifffile>=2023.7"),
     ("jsonschema", "jsonschema>=4.18"),
-    ("sklearn", "scikit-learn>=1.3"),
 )
 
 
@@ -55,7 +54,7 @@ def _log_stderr(message: str) -> None:
 
 def ensure_colab_eval_dependencies(
     *,
-    install_missing: bool = True,
+    install_missing: bool = False,
     find_spec_fn: Callable[[str], Any] | None = None,
     pip_runner: Callable[[list[str]], Any] | None = None,
 ) -> dict[str, Any]:

@@ -819,6 +819,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--self-check", action="store_true", help="Run offline deterministic CPU verification and exit.")
+    p.add_argument("--mock-smoke", action="store_true", help="Alias for --self-check offline CPU verification.")
     return p
 
 
@@ -826,7 +827,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(_normalize_cli_argv(argv))
     arms = parse_arms(args.arms)
 
-    if args.self_check:
+    if args.self_check or args.mock_smoke:
         print(json.dumps(run_self_check(), indent=2), flush=True)
         return 0
 

@@ -35,13 +35,22 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from .streaming_volume_io import (
+    StreamingHannVolumeRunner,
+    stream_write_bigtiff_u8,
+    stream_write_ome_zarr_u8,
+)
 from .train_stos_9um import (
     BASE_STOS_PITCH_UM,
+    StosConfig,
     StosNet,
+    build_active_film_stos,
     compute_spacing_factor,
     config_from_settings,
     ink_logits,
     match_ct_cdf,
+    save_checkpoint,
+    teacher_copy,
 )
 
 MAX_PRIZE_CROP_UM = 2500.0
@@ -604,11 +613,17 @@ def infer_volume_z_roi(
     step: int | None = None,
     global_grid: bool = False,
     precision: str = "bfloat16",
+    allow_sliding_z: bool = False,
     device: str | torch.device | None = None,
 ) -> np.ndarray:
-    """Run single-weights 3D ink inference on a z-ROI <= 2.5 mm using only local <= 2.5 mm cubes."""
+    """Run single-weights 3D ink inference on a z-ROI using only local <= 2.5 mm cubes."""
     z0, z1 = int(z_roi[0]), int(z_roi[1])
-    validate_3d_ink_z_roi(z0, z1, voxel_um)
+    if not math.isfinite(voxel_um) or voxel_um <= 0.0:
+        raise ValueError(f"voxel_um {voxel_um}: expected positive finite float")
+    if z0 < 0 or z1 <= z0:
+        raise ValueError(f"invalid z-ROI [{z0}, {z1}): expected 0 <= z0 < z1")
+    if not bool(allow_sliding_z):
+        validate_3d_ink_z_roi(z0, z1, voxel_um)
     if upsample_factor not in (1, 2, 4):
         raise ValueError(f"upsample_factor {upsample_factor}: expected 1, 2, or 4")
 
@@ -716,184 +731,301 @@ def write_ome_zarr_u8(
     *,
     voxel_um: float,
     z_roi: tuple[int, int],
+    yx_origin: tuple[int, int] = (0, 0),
     overwrite: bool = False,
     levels: int = 3,
+    scratch_dir: str | Path | None = None,
 ) -> Path:
-    """Write multiscale OME-Zarr v0.4 (zstd when available, raw fallback) with zero external Zarr deps."""
-    out_dir = Path(output_path)
-    if out_dir.exists() and not overwrite:
-        raise FileExistsError(f"output already exists: {out_dir}")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Write multiscale OME-Zarr v0.4 (zstd when available, raw fallback) with bounded RAM."""
+    return stream_write_ome_zarr_u8(
+        output_path,
+        data_u8_DHW,
+        voxel_um=voxel_um,
+        z_roi=z_roi,
+        yx_origin=yx_origin,
+        overwrite=overwrite,
+        levels=levels,
+        scratch_dir=scratch_dir,
+    )
 
-    try:
-        import zstandard as zstd
 
-        cctx = zstd.ZstdCompressor(level=3)
-        compressor_meta: dict[str, Any] | None = {"id": "zstd", "level": 3}
-    except Exception:
-        cctx = None
-        compressor_meta = None
+def write_tiff_stack_u8(
+    output_path: str | Path,
+    data_u8_DHW: np.ndarray,
+    *,
+    bigtiff: bool | None = None,
+) -> Path:
+    """Write a 3D uint8 volume as a multi-page TIFF or 64-bit BigTIFF without full-volume RAM spike."""
+    return stream_write_bigtiff_u8(output_path, data_u8_DHW, bigtiff=bigtiff, compression="zlib")
 
-    (out_dir / ".zgroup").write_text(json.dumps({"zarr_format": 2}, indent=2), encoding="utf-8")
-    datasets_meta = []
-    cur = np.asarray(data_u8_DHW, dtype=np.uint8)
 
-    for lvl in range(max(int(levels), 1)):
-        scale = float(2**lvl) * float(voxel_um)
-        datasets_meta.append(
-            {
-                "path": str(lvl),
-                "coordinateTransformations": [
-                    {"type": "scale", "scale": [scale, scale, scale]},
-                    {"type": "translation", "translation": [float(z_roi[0]) * float(voxel_um), 0.0, 0.0]},
-                ],
-            }
+def _run_mock_smoke() -> dict[str, Any]:
+    """Run deterministic offline CPU verification of StosNet crop inference and BigTIFF/OME-Zarr output."""
+    cfg = StosConfig(
+        net="residual",
+        widths=(8, 12, 16, 24, 32, 32),
+        blocks=(1, 1, 1, 1, 1, 1),
+        stem="strided",
+        norm="spacing",
+        field_width=16,
+        field_stride=4,
+        attention=0,
+        standardization="none",
+        ink_head="linear",
+        view_side=32,
+    )
+    model, _ = build_active_film_stos(cfg, seed=17)
+    rng = np.random.default_rng(2026)
+    vol_u8 = rng.integers(40, 210, size=(20, 24, 24), dtype=np.uint8)
+    with tempfile.TemporaryDirectory(prefix="infer_3d_crop_smoke_") as td:
+        tdir = Path(td)
+        ckpt_path = tdir / "smoke_stos.pt"
+        save_checkpoint(
+            ckpt_path,
+            model,
+            teacher_copy(model),
+            None,
+            update=1,
+            extra={"upsample_factor": 2, "base_pitch_um": 2.40},
         )
-        lvl_dir = out_dir / str(lvl)
-        lvl_dir.mkdir(parents=True, exist_ok=True)
-        shape = [int(v) for v in cur.shape]
-        chunks = [min(128, max(s, 1)) for s in shape]
-        zarray = {
-            "chunks": chunks,
-            "compressor": compressor_meta,
-            "dimension_separator": "/",
-            "dtype": "|u1",
-            "fill_value": 0,
-            "filters": None,
-            "order": "C",
-            "shape": shape,
-            "zarr_format": 2,
+        vol_npy = tdir / "vol.npy"
+        np.save(vol_npy, vol_u8)
+        out_tif = tdir / "smoke.tif"
+        out_zarr = tdir / "smoke.ome.zarr"
+        prob = infer_volume_z_roi(
+            model,
+            vol_u8,
+            z_roi=(2, 18),
+            voxel_um=9.362,
+            yx_bounds=(0, 20, 0, 20),
+            upsample_factor=2,
+            precision="float32",
+            device="cpu",
+        )
+        u8 = np.rint(np.clip(prob, 0.0, 1.0) * 255.0).astype(np.uint8)
+        write_tiff_stack_u8(out_tif, u8, bigtiff=True)
+        write_ome_zarr_u8(out_zarr, u8, voxel_um=9.362, z_roi=(2, 18), overwrite=True)
+        rb = VolumeSliceSource(out_zarr, resolution=0).read_padded_cube(0, 0, 0, 16)
+        return {
+            "status": "mock_smoke_ok",
+            "pr2912_compliant": True,
+            "output_shape": list(prob.shape),
+            "bigtiff_bytes": int(out_tif.stat().st_size),
+            "ome_zarr_readback_shape": list(rb.shape),
+            "prob_max": round(float(prob.max()), 5),
         }
-        (lvl_dir / ".zarray").write_text(json.dumps(zarray, indent=2), encoding="utf-8")
-        (lvl_dir / ".zattrs").write_text(json.dumps({"_ARRAY_DIMENSIONS": ["z", "y", "x"]}, indent=2), encoding="utf-8")
-
-        cz_s, cy_s, cx_s = chunks
-        for cz in range(0, (shape[0] + cz_s - 1) // cz_s):
-            for cy in range(0, (shape[1] + cy_s - 1) // cy_s):
-                for cx in range(0, (shape[2] + cx_s - 1) // cx_s):
-                    sub = cur[
-                        cz * cz_s : min((cz + 1) * cz_s, shape[0]),
-                        cy * cy_s : min((cy + 1) * cy_s, shape[1]),
-                        cx * cx_s : min((cx + 1) * cx_s, shape[2]),
-                    ]
-                    if not np.any(sub):
-                        continue
-                    buf = np.zeros((cz_s, cy_s, cx_s), dtype=np.uint8)
-                    buf[: sub.shape[0], : sub.shape[1], : sub.shape[2]] = sub
-                    raw_bytes = buf.tobytes(order="C")
-                    payload = cctx.compress(raw_bytes) if cctx is not None else raw_bytes
-                    cpath = lvl_dir / str(cz) / str(cy) / str(cx)
-                    cpath.parent.mkdir(parents=True, exist_ok=True)
-                    cpath.write_bytes(payload)
-
-        if lvl + 1 < levels:
-            # 2x box-mean pyramid step
-            pz = (cur.shape[0] // 2) * 2
-            py = (cur.shape[1] // 2) * 2
-            px = (cur.shape[2] // 2) * 2
-            if pz < 2 or py < 2 or px < 2:
-                datasets_meta = datasets_meta[: lvl + 1]
-                break
-            cur = (
-                cur[:pz, :py, :px]
-                .reshape(pz // 2, 2, py // 2, 2, px // 2, 2)
-                .mean(axis=(1, 3, 5))
-                .round()
-                .astype(np.uint8)
-            )
-
-    zattrs = {
-        "multiscales": [
-            {
-                "version": "0.4",
-                "name": out_dir.stem,
-                "axes": [
-                    {"name": "z", "type": "space", "unit": "micrometer"},
-                    {"name": "y", "type": "space", "unit": "micrometer"},
-                    {"name": "x", "type": "space", "unit": "micrometer"},
-                ],
-                "datasets": datasets_meta,
-            }
-        ],
-        "evaluated_z_roi": [int(z_roi[0]), int(z_roi[1])],
-        "voxel_um": float(voxel_um),
-    }
-    (out_dir / ".zattrs").write_text(json.dumps(zattrs, indent=2), encoding="utf-8")
-    return out_dir
-
-
-def write_tiff_stack_u8(output_path: str | Path, data_u8_DHW: np.ndarray) -> Path:
-    """Write a 3D uint8 volume as a multi-page TIFF (uses tifffile if present, stdlib fallback otherwise)."""
-    out_file = Path(output_path)
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    arr = np.ascontiguousarray(data_u8_DHW, dtype=np.uint8)
-    if arr.ndim != 3:
-        raise ValueError(f"expected 3D uint8 array for TIFF stack, got shape {arr.shape}")
-
-    try:
-        import tifffile
-
-        tifffile.imwrite(out_file, arr, compression="zlib")
-        return out_file
-    except Exception:
-        pass
-
-    # Pure-stdlib uncompressed little-endian Classic TIFF multi-IFD writer.
-    D, H, W = arr.shape
-    parts = [struct.pack("<2sHI", b"II", 42, 8)]
-    offset = 8
-    for d in range(D):
-        plane = arr[d].tobytes(order="C")
-        n_tags = 8
-        ifd_size = 2 + n_tags * 12 + 4
-        data_offset = offset + ifd_size
-        next_ifd_offset = (data_offset + len(plane)) if (d + 1 < D) else 0
-        tags = [
-            struct.pack("<HHII", 256, 4, 1, W),            # ImageWidth
-            struct.pack("<HHII", 257, 4, 1, H),            # ImageLength
-            struct.pack("<HHII", 258, 3, 1, 8),            # BitsPerSample
-            struct.pack("<HHII", 259, 3, 1, 1),            # Compression = None
-            struct.pack("<HHII", 262, 3, 1, 1),            # Photometric = BlackIsZero
-            struct.pack("<HHII", 273, 4, 1, data_offset),  # StripOffsets
-            struct.pack("<HHII", 278, 4, 1, H),            # RowsPerStrip
-            struct.pack("<HHII", 279, 4, 1, len(plane)),   # StripByteCounts
-        ]
-        ifd = struct.pack("<H", n_tags) + b"".join(tags) + struct.pack("<I", next_ifd_offset)
-        parts.append(ifd)
-        parts.append(plane)
-        offset = data_offset + len(plane)
-    out_file.write_bytes(b"".join(parts))
-    return out_file
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run single-weights 3D ink inference on a <= 2.5 mm z-ROI without segmentation."
+        description="Run single-weights 3D ink inference on a z-ROI using local <= 2.5 mm cubes."
     )
-    parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--volume", type=str, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--voxel-um", type=float, required=True)
-    parser.add_argument("--z-roi", type=int, nargs=2, required=True, metavar=("Z0", "Z1"))
+    parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument("--volume", type=str, default=None)
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--voxel-um", type=float, default=9.362)
+    parser.add_argument("--z-roi", type=int, nargs=2, default=None, metavar=("Z0", "Z1"))
     parser.add_argument("--yx-bounds", type=int, nargs=4, default=None, metavar=("Y0", "Y1", "X0", "X1"))
     parser.add_argument("--resolution", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--step", type=int, default=None)
     parser.add_argument("--global-grid", action="store_true", help="Align tile starts to whole-volume lattice [0, V).")
+    parser.add_argument(
+        "--allow-sliding-z",
+        action="store_true",
+        help="Allow z-ROI spans > 2.5 mm by sliding <= 2.5 mm 3D crops with streaming Hann accumulation.",
+    )
+    parser.add_argument("--bigtiff", action="store_true", help="Force 64-bit BigTIFF output.")
+    parser.add_argument("--scratch-dir", type=Path, default=None)
     parser.add_argument("--precision", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--dry-run", action="store_true", help="Validate CLI arguments and <= 2.5 mm crop bounds.")
+    parser.add_argument("--mock-smoke", action="store_true", help="Run offline synthetic CPU smoke check and exit.")
     return parser.parse_args(argv)
+
+
+def _stream_stos_volume_to_outputs(
+    model: StosNet,
+    vol: VolumeSliceSource,
+    *,
+    z_roi: tuple[int, int],
+    voxel_um: float,
+    yx_bounds: tuple[int, int, int, int] | None,
+    upsample_factor: int,
+    cdf_lut_256: np.ndarray | None,
+    base_pitch_um: float,
+    step: int | None,
+    global_grid: bool,
+    precision: str,
+    device: str | torch.device,
+    out_path: Path,
+    bigtiff: bool,
+    overwrite: bool,
+    scratch_dir: Path | None,
+) -> None:
+    z0, z1 = int(z_roi[0]), int(z_roi[1])
+    sz, sy, sx = vol.shape
+    if z1 > sz:
+        raise ValueError(f"z-ROI [{z0}, {z1}) exceeds volume Z dimension {sz}")
+    y0, y1, x0, x1 = (0, sy, 0, sx) if yx_bounds is None else tuple(int(v) for v in yx_bounds)
+    if y0 < 0 or x0 < 0 or y1 <= y0 or x1 <= x0 or y1 > sy or x1 > sx:
+        raise ValueError(f"invalid yx_bounds {(y0, y1, x0, x1)} for volume shape {vol.shape}")
+
+    view_side = int(model.config.view_side)
+    native_crop_side = view_side // int(upsample_factor)
+    validate_3d_crop_side(native_crop_side, voxel_um)
+    stride_vox = max(1, (native_crop_side * 3) // 4) if step is None else int(step)
+    if stride_vox < 1 or stride_vox > native_crop_side:
+        raise ValueError(f"step {stride_vox}: expected integer in [1, {native_crop_side}]")
+
+    starts_z = tile_starts(z0, z1, native_crop_side, stride_vox, global_grid=bool(global_grid), volume_stop=sz)
+    starts_y = tile_starts(y0, y1, native_crop_side, stride_vox, global_grid=bool(global_grid), volume_stop=sy)
+    starts_x = tile_starts(x0, x1, native_crop_side, stride_vox, global_grid=bool(global_grid), volume_stop=sx)
+
+    dev = torch.device(device)
+    model = model.to(dev)
+    model.eval()
+    use_autocast = dev.type == "cuda" and precision == "bfloat16"
+    spacing_scalar = float(
+        compute_spacing_factor(voxel_um, upsample_factor=float(upsample_factor), base_pitch_um=base_pitch_um)
+    )
+
+    def _eval_one(oz: int, oy: int, ox: int, _tidx: int, _ntot: int) -> np.ndarray:
+        cube_u8 = vol.read_padded_cube(oz, oy, ox, native_crop_side)
+        with torch.no_grad():
+            raw_t = torch.from_numpy(cube_u8[None]).to(dev)
+            valid_t = tile_validity_u8(raw_t[0])[None]
+            if not bool(valid_t.any()):
+                return np.zeros((native_crop_side, native_crop_side, native_crop_side), dtype=np.float32)
+            if cdf_lut_256 is not None:
+                ct_t = match_ct_cdf(raw_t, cdf_lut_256, valid_t)
+            else:
+                ct_t = torch.where(valid_t, raw_t.to(torch.float32) / 255.0, 0.0)
+            if upsample_factor > 1:
+                ct_in = F.interpolate(
+                    ct_t[:, None],
+                    size=(view_side, view_side, view_side),
+                    mode="trilinear",
+                    align_corners=True,
+                )[:, 0]
+                val_in = (
+                    F.interpolate(
+                        valid_t[:, None].float(),
+                        size=(view_side, view_side, view_side),
+                        mode="nearest",
+                    )[:, 0]
+                    > 0.5
+                )
+            else:
+                ct_in, val_in = ct_t, valid_t
+            with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_autocast):
+                field_BCDHW = model(ct_in, val_in, spacing_V=spacing_scalar)
+            logit_DHW = _dense_window_logits(model, field_BCDHW.float(), native_crop_side)[0]
+            prob_t = torch.where(valid_t[0], torch.sigmoid(torch.clamp(logit_DHW, -40.0, 40.0)), 0.0)
+            return prob_t.cpu().numpy().astype(np.float32)
+
+    with StreamingHannVolumeRunner(
+        z_roi=(z0, z1),
+        yx_bounds=(y0, y1, x0, x1),
+        eff_shape=(native_crop_side, native_crop_side, native_crop_side),
+        starts_z=starts_z,
+        starts_y=starts_y,
+        starts_x=starts_x,
+        scratch_dir=scratch_dir,
+    ) as runner:
+        out_u8, _ = runner.run(_eval_one)
+        suffix = out_path.name.lower()
+        if suffix.endswith((".tif", ".tiff")):
+            write_tiff_stack_u8(out_path, out_u8, bigtiff=(True if bigtiff else None))
+        else:
+            write_ome_zarr_u8(
+                out_path,
+                out_u8,
+                voxel_um=voxel_um,
+                z_roi=(z0, z1),
+                yx_origin=(y0, x0),
+                overwrite=overwrite,
+                scratch_dir=scratch_dir,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.mock_smoke:
+        print(json.dumps(_run_mock_smoke(), indent=2), flush=True)
+        return 0
+    if args.dry_run:
+        z_roi_pair = [int(args.z_roi[0]), int(args.z_roi[1])] if args.z_roi is not None else [0, 256]
+        if not args.allow_sliding_z:
+            validate_3d_ink_z_roi(z_roi_pair[0], z_roi_pair[1], float(args.voxel_um))
+        max_side = min(256, int(math.floor(MAX_PRIZE_CROP_UM / float(args.voxel_um))))
+        validate_3d_crop_side(max_side, float(args.voxel_um))
+        print(
+            json.dumps(
+                {
+                    "status": "dry_run_ok",
+                    "pr2912_compliant": True,
+                    "voxel_um": float(args.voxel_um),
+                    "z_roi": z_roi_pair,
+                    "allow_sliding_z": bool(args.allow_sliding_z),
+                    "max_crop_side_vox": max_side,
+                    "checkpoint": str(args.checkpoint) if args.checkpoint else None,
+                    "volume": str(args.volume) if args.volume else None,
+                    "out": str(args.out) if args.out else None,
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
+        return 0
+
+    missing_flags = [
+        flag
+        for flag, val in (
+            ("--checkpoint", args.checkpoint),
+            ("--volume", args.volume),
+            ("--out", args.out),
+            ("--z-roi", args.z_roi),
+        )
+        if val is None
+    ]
+    if missing_flags:
+        raise SystemExit(f"error: missing required arguments: {', '.join(missing_flags)}")
+
     z0, z1 = int(args.z_roi[0]), int(args.z_roi[1])
-    validate_3d_ink_z_roi(z0, z1, float(args.voxel_um))
+    if not args.allow_sliding_z:
+        validate_3d_ink_z_roi(z0, z1, float(args.voxel_um))
 
     dev = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     model, frozen_meta = load_frozen_3d_ink_checkpoint(args.checkpoint, device=dev)
     vol = VolumeSliceSource(args.volume, resolution=args.resolution)
+
+    sz, sy, sx = vol.shape
+    y0, y1, x0, x1 = (0, sy, 0, sx) if args.yx_bounds is None else tuple(int(v) for v in args.yx_bounds)
+    est_vox = max(0, z1 - z0) * max(0, y1 - y0) * max(0, x1 - x0)
+    suffix = args.out.name.lower()
+
+    if (bool(args.allow_sliding_z) or est_vox > 16_777_216) and not suffix.endswith(".npz"):
+        _stream_stos_volume_to_outputs(
+            model,
+            vol,
+            z_roi=(z0, z1),
+            voxel_um=float(args.voxel_um),
+            yx_bounds=tuple(args.yx_bounds) if args.yx_bounds is not None else None,
+            upsample_factor=frozen_meta["upsample_factor"],
+            cdf_lut_256=frozen_meta["cdf_lut_256"],
+            base_pitch_um=frozen_meta["base_pitch_um"],
+            step=args.step,
+            global_grid=bool(args.global_grid),
+            precision=args.precision,
+            device=dev,
+            out_path=args.out,
+            bigtiff=bool(args.bigtiff),
+            overwrite=bool(args.overwrite),
+            scratch_dir=args.scratch_dir,
+        )
+        return 0
 
     prob_DHW = infer_volume_z_roi(
         model,
@@ -908,12 +1040,12 @@ def main(argv: list[str] | None = None) -> int:
         step=args.step,
         global_grid=bool(args.global_grid),
         precision=args.precision,
+        allow_sliding_z=bool(args.allow_sliding_z),
         device=dev,
     )
     out_u8 = np.rint(np.clip(prob_DHW, 0.0, 1.0) * 255.0).astype(np.uint8)
-    suffix = args.out.name.lower()
     if suffix.endswith((".tif", ".tiff")):
-        write_tiff_stack_u8(args.out, out_u8)
+        write_tiff_stack_u8(args.out, out_u8, bigtiff=(True if args.bigtiff else None))
     elif suffix.endswith(".npz"):
         args.out.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
@@ -928,7 +1060,9 @@ def main(argv: list[str] | None = None) -> int:
             out_u8,
             voxel_um=float(args.voxel_um),
             z_roi=(z0, z1),
+            yx_origin=(y0, x0),
             overwrite=args.overwrite,
+            scratch_dir=args.scratch_dir,
         )
     return 0
 
